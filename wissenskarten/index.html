@@ -92,7 +92,7 @@ input:focus-visible,textarea:focus-visible,select:focus-visible,button:focus-vis
 .toolbar input[type=search]{flex:1;min-width:160px}
 .empty{text-align:center;padding:40px 16px;color:var(--muted)}
 .empty h3{color:var(--fg);margin-bottom:6px}
-.banner{border-radius:10px;padding:9px 12px;font-size:14px;display:flex;gap:10px;align-items:flex-start;background:var(--soft);border:1px solid var(--line);margin-top:10px}
+.banner{border-radius:10px;padding:9px 12px;font-size:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--soft);border:1px solid var(--line);margin-top:10px}
 .banner.warn{background:var(--warn-soft);border-color:transparent}
 .banner span{flex:1}
 .progress{height:6px;background:var(--soft);border-radius:4px;overflow:hidden}
@@ -230,7 +230,7 @@ function grade(c, g) {
 const previewInterval = (c, g) => { const x = { ...c }; grade(x, g); if (g === 0) return '10 Min'; return x.interval === 1 ? '1 Tag' : x.interval + ' Tage'; };
 
 /* ---------- Speicher ---------- */
-const deckPath = id => 'data/users/' + S.uid + '/decks' + (id ? '/' + id : '');
+const deckPath = id => (S.uid ? 'data/users/' + S.uid + '/decks' : 'decks') + (id ? '/' + id : '');
 const pending = new Map();
 function saveDeck(deck) {
   deck.updated = Date.now();
@@ -255,29 +255,42 @@ function wrapWrite(p, what) {
 function flushPending() { for (const [id, t] of pending) { clearTimeout(t); const deck = getDeck(id); if (deck) { const d = { ...deck }; delete d.id; db.doc(deckPath(id)).set(d).catch(() => {}); } } pending.clear(); }
 
 /* ---------- Start ---------- */
-const use = n => (window.claude && typeof claude.use === 'function') ? claude.use(n).catch(() => null) : Promise.resolve(null);
+const use = n => (window.claude && typeof claude.use === 'function') ? claude.use(n).catch(e => { console.warn('use', n, e); return null; }) : Promise.resolve(null);
+const wait = ms => new Promise(r => setTimeout(r, ms));
 function boot(snap) {
   if (snap && snap.tab) { S.tab = snap.tab; S.screen = snap.screen || null; S.make = Object.assign(S.make, snap.make || {}, { phase: snap.make && snap.make.draft ? 'draft' : 'idle', ctl: null }); }
   routeFromHash();
   render();
-  Promise.all([use('db'), use('sample'), use('user')]).then(([d, s, u]) => {
-    db = d; sample = s; user = u;
-    S.ai = !!sample;
-    if (db && user) user.id().then(id => { if (!id) { startLocal(); } else { S.uid = id; startDb(); } render(); }).catch(() => { startLocal(); render(); });
-    else startLocal();
-    render();
-  });
+  connect();
   window.addEventListener('hashchange', () => { routeFromHash(); render(); });
   window.addEventListener('pagehide', () => { if (S.storage === 'db') flushPending(); });
   if (window.claude && claude.hot && claude.hot.snapshot) claude.hot.snapshot(() => ({ tab: S.tab, screen: S.screen, make: { draft: S.make.draft, text: S.make.text, topic: S.make.topic, target: S.make.target, count: S.make.count } }));
 }
-function startLocal() {
+async function connect() {
+  setState('busy', 'verbinde …');
+  let tries = 0;
+  while (tries < 3) {
+    tries++;
+    const [d, s, u] = await Promise.all([use('db'), use('sample'), use('user')]);
+    db = d; sample = s; user = u;
+    if (db || window.claude) break;
+    await wait(1500); /* die Brücke zum Viewer ist manchmal erst nach dem ersten Bild da */
+  }
+  S.ai = !!sample;
+  if (!db) { startLocal(window.claude ? 'Die Datenbank ist in dieser Ansicht nicht erreichbar.' : 'Die Seite läuft außerhalb des Claude-Viewers.'); render(); return; }
+  let id = null;
+  if (user) { try { id = await user.id(); } catch (e) { console.warn('user.id', e); } }
+  S.uid = id || null;
+  startDb();
+  render();
+}
+function startLocal(why) {
   S.storage = 'local'; S.decks = LS.get('wk_decks', []); S.loaded = true;
-  banner('warn', 'Keine Verbindung zum Konto. Alles wird nur in diesem Browser gespeichert.', 'local');
+  banner('warn', (why ? why + ' ' : '') + 'Alles wird nur in diesem Browser gespeichert.', 'local', { label: 'Neu verbinden', fn: () => { removeBanner('local'); connect(); } });
   setState('warn', 'nur lokal');
 }
 function startDb() {
-  S.storage = 'db'; setState('busy', 'lade …');
+  S.storage = 'db'; S.loaded = false; setState('busy', 'lade …');
   const timer = setTimeout(() => { if (!S.loaded) banner('warn', 'Die Daten sind noch nicht erreichbar. Was du siehst, ist vielleicht nicht aktuell.', 'slow'); }, 10000);
   db.collection(deckPath()).onSnapshot(snap => {
     S.decks = snap.docs.map(d => ({ id: d.id, ...thaw(d.data()) })).map(normDeck).sort((a, b) => (b.updated || 0) - (a.updated || 0));
@@ -285,8 +298,9 @@ function startDb() {
     render();
   }, e => {
     console.warn('db', e); clearTimeout(timer);
-    if (e && e.code === 'revoked') setState('warn', 'Verbindung getrennt');
-    else if (!S.loaded) startLocal();
+    const code = (e && e.code) || 'unbekannt';
+    if (code === 'revoked') { setState('warn', 'Verbindung getrennt'); banner('warn', 'Die Verbindung zum Konto wurde getrennt.', 'local', { label: 'Neu verbinden', fn: () => { removeBanner('local'); connect(); } }); }
+    else if (!S.loaded) { S.storage = 'none'; startLocal('Laden aus dem Konto fehlgeschlagen (' + code + (S.uid ? ', privater Bereich' : ', gemeinsamer Bereich') + ').'); }
     render();
   });
 }
@@ -294,11 +308,12 @@ function normDeck(d) { d.cards = Array.isArray(d.cards) ? d.cards : []; d.questi
 function setState(kind, text) { const el = $('#state'); el.className = 'state ' + kind; $('#stateText').textContent = text; }
 
 /* ---------- Hinweise ---------- */
-function banner(kind, text, key) {
+function banner(kind, text, key, action) {
   removeBanner(key);
   const el = document.createElement('div'); el.className = 'banner ' + kind; el.dataset.key = key || '';
-  el.innerHTML = '<span>' + esc(text) + '</span><button type="button" class="btn small ghost" aria-label="Hinweis schließen">✕</button>';
-  el.querySelector('button').onclick = () => el.remove();
+  el.innerHTML = '<span>' + esc(text) + '</span>' + (action ? '<button type="button" class="btn small" data-action>' + esc(action.label) + '</button>' : '') + '<button type="button" class="btn small ghost" aria-label="Hinweis schließen">✕</button>';
+  el.querySelector('button[aria-label]').onclick = () => el.remove();
+  if (action) el.querySelector('[data-action]').onclick = action.fn;
   $('#banners').append(el);
 }
 function removeBanner(key) { if (key) $('#banners').querySelectorAll('[data-key="' + key + '"]').forEach(e => e.remove()); }
