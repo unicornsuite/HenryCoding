@@ -270,8 +270,9 @@ const VERBS = [
 function seedVerbs() {
   if (S.seeded || !S.loaded) return; S.seeded = true;
   if (getDeck(VERB_DECK_ID) || LS.get('wk_seed_' + VERB_DECK_ID, false)) return;
-  const d = { id: VERB_DECK_ID, title: 'Unregelmäßige Verben: be – burst', subject: 'Englisch', kind: 'verbs', lang: 'en-US', created: Date.now(), updated: Date.now(), cards: VERBS.map(v => verbCard(...v)), questions: [] };
-  S.decks.unshift(d); saveDeck(d); LS.set('wk_seed_' + VERB_DECK_ID, true);
+  const d = { id: VERB_DECK_ID, title: 'Unregelmäßige Verben: be – burst', subject: 'Englisch', kind: 'verbs', lang: 'en-US', created: Date.now(), updated: 1, cards: VERBS.map(v => verbCard(...v)), questions: [] };
+  d.updated = 1; /* bewusst alt: ein Stand aus dem Konto gewinnt beim Zusammenführen */
+  S.decks.unshift(d); persistLocal(); if (S.storage === 'db') uploadDeck(d); LS.set('wk_seed_' + VERB_DECK_ID, true);
   toast('Thema „Unregelmäßige Verben“ angelegt');
 }
 function newQuestion(q, options, answer, why) { return { id: uid('q'), q, options, answer, why: why || '' }; }
@@ -293,20 +294,25 @@ function grade(c, g) {
 }
 const previewInterval = (c, g) => { const x = { ...c }; grade(x, g); if (g === 0) return '10 Min'; return x.interval === 1 ? '1 Tag' : x.interval + ' Tage'; };
 
-/* ---------- Speicher ---------- */
+/* ---------- Speicher: lokal zuerst, Konto im Hintergrund ----------
+   Alles liegt immer auch in localStorage. Antwortet das Konto, werden beide Stände zusammengeführt;
+   antwortet es nicht, bleibt die App benutzbar und versucht es später erneut. */
 const deckPath = id => (S.uid ? 'data/users/' + S.uid + '/decks' : 'decks') + (id ? '/' + id : '');
 const pending = new Map();
+function persistLocal() { LS.set('wk_decks', S.decks); }
 function saveDeck(deck) {
-  deck.updated = Date.now();
+  deck.updated = Date.now(); persistLocal();
   if (S.storage === 'db') {
     clearTimeout(pending.get(deck.id));
-    pending.set(deck.id, setTimeout(() => { pending.delete(deck.id); const d = { ...deck }; delete d.id; wrapWrite(db.doc(deckPath(deck.id)).set(d), 'Thema „' + deck.title + '“'); }, 400));
-  } else { LS.set('wk_decks', S.decks); }
+    pending.set(deck.id, setTimeout(() => { pending.delete(deck.id); uploadDeck(deck); }, 400));
+  }
 }
+function uploadDeck(deck) { const d = { ...deck }; delete d.id; return wrapWrite(db.doc(deckPath(deck.id)).set(d), 'Thema „' + deck.title + '“'); }
 function delDeck(id) {
-  S.decks = S.decks.filter(d => d.id !== id);
+  S.decks = S.decks.filter(d => d.id !== id); persistLocal();
   if (id === VERB_DECK_ID) LS.set('wk_seed_' + id, true);
-  if (S.storage === 'db') wrapWrite(db.doc(deckPath(id)).delete(), 'Löschen'); else LS.set('wk_decks', S.decks);
+  const gone = LS.get('wk_deleted', {}); gone[id] = Date.now(); LS.set('wk_deleted', gone); /* damit das Konto es nicht zurückbringt */
+  if (S.storage === 'db') wrapWrite(db.doc(deckPath(id)).delete(), 'Löschen');
 }
 function wrapWrite(p, what) {
   return p.catch(e => {
@@ -322,8 +328,10 @@ function flushPending() { for (const [id, t] of pending) { clearTimeout(t); cons
 /* ---------- Start ---------- */
 const use = n => (window.claude && typeof claude.use === 'function') ? claude.use(n).catch(e => { console.warn('use', n, e); return null; }) : Promise.resolve(null);
 const wait = ms => new Promise(r => setTimeout(r, ms));
+const withTimeout = (p, ms) => new Promise((res, rej) => { const t = setTimeout(() => rej(Object.assign(new Error('timeout'), { code: 'timeout' })), ms); Promise.resolve(p).then(v => { clearTimeout(t); res(v); }, e => { clearTimeout(t); rej(e); }); });
 function boot(snap) {
   if (snap && snap.tab) { S.tab = snap.tab; S.screen = snap.screen || null; S.make = Object.assign(S.make, snap.make || {}, { phase: snap.make && snap.make.draft ? 'draft' : 'idle', ctl: null }); }
+  S.storage = 'local'; S.decks = LS.get('wk_decks', []).map(normDeck); S.loaded = true; seedVerbs();
   routeFromHash();
   render();
   connect();
@@ -331,62 +339,81 @@ function boot(snap) {
   window.addEventListener('pagehide', () => { if (S.storage === 'db') flushPending(); });
   if (window.claude && claude.hot && claude.hot.snapshot) claude.hot.snapshot(() => ({ tab: S.tab, screen: S.screen, make: { draft: S.make.draft, text: S.make.text, topic: S.make.topic, target: S.make.target, count: S.make.count } }));
 }
+let connecting = false;
 async function connect() {
+  if (connecting) return; connecting = true;
   setState('busy', 'verbinde …');
-  /* Die Brücke zum Viewer ist manchmal erst kurz nach dem ersten Bild da: bis zu 6 s darauf warten */
-  for (let i = 0; i < 30 && !(window.claude && typeof claude.use === 'function'); i++) await wait(200);
-  const [d, s, u] = await Promise.all([use('db'), use('sample'), use('user')]);
-  db = d; sample = s; user = u;
-  S.ai = !!sample;
-  if (!db) { startLocal(window.claude ? 'Die Datenbank ist in dieser Ansicht nicht erreichbar.' : 'Die Seite läuft außerhalb des Claude-Viewers.'); render(); return; }
-  let id = null;
-  if (user) { try { id = await user.id(); } catch (e) { console.warn('user.id', e); } }
-  S.uid = id || null;
-  startDb();
+  try {
+    /* Die Brücke zum Viewer ist manchmal erst kurz nach dem ersten Bild da: bis zu 6 s darauf warten */
+    for (let i = 0; i < 30 && !(window.claude && typeof claude.use === 'function'); i++) await wait(200);
+    const [d, s, u] = await Promise.all([use('db'), use('sample'), use('user')]);
+    db = d; sample = s; user = u;
+    S.ai = !!sample; render();
+    if (!db) { offline(window.claude ? 'Die Datenbank ist in dieser Ansicht nicht verfügbar.' : 'Die Seite läuft außerhalb des Claude-Viewers.'); return; }
+    let id = null;
+    if (user) { try { id = await withTimeout(user.id(), 8000); } catch (e) { console.warn('user.id', e); } }
+    S.uid = id || null;
+    await startDb();
+  } finally { connecting = false; }
+}
+function offline(why) {
+  S.storage = 'local'; setState('warn', 'nur lokal');
+  banner('warn', why + ' Alles bleibt auf diesem Gerät gespeichert.', 'local', { label: 'Neu verbinden', fn: () => { removeBanner('local'); connect(); } });
   render();
 }
-function startLocal(why) {
-  S.storage = 'local'; S.decks = LS.get('wk_decks', []).map(normDeck); S.loaded = true; seedVerbs();
-  banner('warn', (why ? why + ' ' : '') + 'Alles wird nur in diesem Browser gespeichert.', 'local', { label: 'Neu verbinden', fn: () => { removeBanner('local'); connect(); } });
-  setState('warn', 'nur lokal');
+let liveUnsub = null, refreshing = false, lastSync = 0;
+function cloudDecks(snap) { return ((snap && snap.docs) ? snap.docs : []).map(d => ({ id: d.id, ...thaw(d.data()) })).map(normDeck); }
+/* Erster Abgleich: Konto und Gerät zusammenführen. Pro Thema gewinnt der neuere Stand; was nur hier liegt, wird hochgeladen;
+   was hier gelöscht wurde, wird auch im Konto gelöscht. */
+function mergeCloud(snap) {
+  const incoming = cloudDecks(snap), gone = LS.get('wk_deleted', {}), seen = new Set(), result = [];
+  for (const c of incoming) {
+    seen.add(c.id);
+    if (gone[c.id] && gone[c.id] > (c.updated || 0)) { wrapWrite(db.doc(deckPath(c.id)).delete(), 'Löschen'); continue; }
+    const l = getDeck(c.id);
+    if (l && (pending.has(c.id) || (l.updated || 0) > (c.updated || 0))) { result.push(l); if (!pending.has(c.id)) uploadDeck(l); }
+    else result.push(c);
+  }
+  for (const l of S.decks) if (!seen.has(l.id)) { result.push(l); uploadDeck(l); }
+  S.decks = result.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  LS.set('wk_deleted', {}); persistLocal();
 }
-let liveUnsub = null, refreshing = false;
+/* Spätere Live-Stände: das Konto gilt, nur noch nicht geschriebene Änderungen bleiben */
 function applySnap(snap) {
-  const docs = (snap && snap.docs) ? snap.docs : [];
-  const incoming = docs.map(d => ({ id: d.id, ...thaw(d.data()) })).map(normDeck);
-  /* Themen mit noch ungespeicherten Änderungen behalten ihren hiesigen Stand */
-  const ids = new Set(incoming.map(d => d.id));
-  const unsent = S.decks.filter(d => pending.has(d.id) && !ids.has(d.id)); /* gerade angelegt, Schreiben steht noch aus */
+  const incoming = cloudDecks(snap), ids = new Set(incoming.map(d => d.id));
+  const unsent = S.decks.filter(d => pending.has(d.id) && !ids.has(d.id));
   S.decks = unsent.concat(incoming.map(d => pending.has(d.id) ? (getDeck(d.id) || d) : d)).sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  persistLocal();
 }
-/* Wie Vocado: erst einmal lesen (get), danach Live-Updates nur als Zugabe. Ein Fehler beim Abonnieren wirft nicht auf „lokal“ zurück. */
 async function startDb() {
-  S.storage = 'db'; S.loaded = false; setState('busy', 'lade …');
+  setState('busy', 'lade Konto …');
   const col = db.collection(deckPath());
-  const timer = setTimeout(() => { if (!S.loaded) banner('warn', 'Die Daten sind noch nicht erreichbar. Was du siehst, ist vielleicht nicht aktuell.', 'slow'); }, 10000);
-  try {
-    const snap = await col.get();
-    clearTimeout(timer); removeBanner('slow');
-    applySnap(snap); S.loaded = true; setState('ok', 'gespeichert'); seedVerbs(); render();
-  } catch (e) {
-    console.warn('db get', e); clearTimeout(timer);
-    const code = (e && e.code) || (e && e.message) || 'unbekannt';
-    S.storage = 'none'; startLocal('Laden aus dem Konto fehlgeschlagen (' + code + (S.uid ? ', privater Bereich' : ', gemeinsamer Bereich') + ').'); render();
+  let snap;
+  try { snap = await withTimeout(col.get(), 10000); }
+  catch (e) {
+    console.warn('db get', e);
+    const code = e && e.code === 'timeout' ? 'keine Antwort' : (e && (e.code || e.message)) || 'unbekannt';
+    offline('Das Konto antwortet nicht (' + code + (S.uid ? ', privater Bereich' : ', gemeinsamer Bereich') + ').');
     return;
   }
+  S.storage = 'db'; removeBanner('local');
+  mergeCloud(snap); lastSync = Date.now(); setState('ok', 'gespeichert'); render();
   try {
     if (liveUnsub) { try { liveUnsub(); } catch {} }
-    liveUnsub = col.onSnapshot(snap => { if (snap.metadata && snap.metadata.fromCache) return; applySnap(snap); render(); },
-      e => { console.warn('live', e); if (e && e.code === 'revoked') { setState('warn', 'Verbindung getrennt'); banner('warn', 'Die Verbindung zum Konto wurde getrennt.', 'local', { label: 'Neu verbinden', fn: () => { removeBanner('local'); connect(); } }); } });
+    liveUnsub = col.onSnapshot(s2 => { if (s2.metadata && s2.metadata.fromCache) return; applySnap(s2); render(); },
+      e => { console.warn('live', e); if (e && e.code === 'revoked') { S.storage = 'local'; setState('warn', 'Verbindung getrennt'); banner('warn', 'Die Verbindung zum Konto wurde getrennt.', 'local', { label: 'Neu verbinden', fn: () => { removeBanner('local'); connect(); } }); } });
   } catch (e) { console.warn('onSnapshot', e); }
 }
 async function refreshDb() {
-  if (S.storage !== 'db' || !db || refreshing) return; refreshing = true;
-  try { applySnap(await db.collection(deckPath()).get()); render(); } catch (e) { console.warn('refresh', e); }
+  if (!db || refreshing || connecting || Date.now() - lastSync < 4000) return; refreshing = true;
+  try {
+    if (S.storage === 'db') { applySnap(await withTimeout(db.collection(deckPath()).get(), 10000)); lastSync = Date.now(); render(); }
+    else { removeBanner('local'); await startDb(); } /* beim Zurückkommen noch einmal versuchen */
+  } catch (e) { console.warn('refresh', e); }
   refreshing = false;
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshDb(); });
-window.addEventListener('pageshow', refreshDb);
+window.addEventListener('pageshow', e => { if (e.persisted) refreshDb(); });
 function normDeck(d) { d.cards = Array.isArray(d.cards) ? d.cards : []; d.questions = Array.isArray(d.questions) ? d.questions : []; d.title = String(d.title || 'Ohne Titel'); d.subject = String(d.subject || ''); d.cards.forEach(c => { if (c.kind === 'verb' && c.forms) syncVerb(c); }); return d; }
 function setState(kind, text) { const el = $('#state'); el.className = 'state ' + kind; $('#stateText').textContent = text; }
 
