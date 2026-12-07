@@ -117,6 +117,22 @@ input:focus-visible,textarea:focus-visible,select:focus-visible,button:focus-vis
 .grades button small{font-weight:400;font-size:12px;color:var(--muted)}
 .grades button:not(.primary){background:var(--soft)}
 .grades button.primary small{color:inherit;opacity:.85}
+/* Schreiben und Sprechen */
+.face.still{position:static;min-height:150px;justify-content:center}
+.result{border-radius:12px;padding:12px 14px;background:var(--soft);display:flex;flex-direction:column;gap:6px}
+.result.good{background:var(--ok-soft)} .result.bad{background:var(--warn-soft)} .result.half{background:var(--accent-soft)}
+.result .rline{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.result .lbl{font-size:12px;color:var(--muted);min-width:110px}
+.result .exp{font-weight:500;font-size:17px}
+.result .got{font-size:13px;color:var(--muted);text-decoration:line-through}
+.row .btn .sub{display:block;font-weight:400;font-size:12px;opacity:.8;margin-top:1px}
+.row .btn{flex-direction:column;line-height:1.15}
+.speak{display:flex;flex-direction:column;align-items:center;gap:12px;padding:8px 0}
+.mic{width:84px;height:84px;border-radius:50%;border:0;background:var(--accent);color:var(--accent-ink);display:flex;align-items:center;justify-content:center;transition:transform .15s}
+.mic:active{transform:scale(.96)}
+.mic.live{animation:pulse 1.2s ease-in-out infinite;background:var(--warn)}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(194,80,46,.35)}50%{box-shadow:0 0 0 14px rgba(194,80,46,0)}}
+@media (prefers-reduced-motion: reduce){ .mic.live{animation:none} }
 /* Karten im Thema */
 .kc{padding:14px 0;display:flex;flex-direction:column;gap:6px}
 .kc .front{font-weight:500;overflow-wrap:anywhere;white-space:pre-wrap}
@@ -198,6 +214,7 @@ const S = {
   tab: 'home', screen: null, decks: [], storage: 'none', loaded: false, search: '',
   session: null, quiz: null, make: { phase: 'idle', draft: null, err: '', ctl: null, text: '', topic: '', target: '', count: 10 },
   ai: null, // null = unbekannt, false = aus, true = an
+  mode: 'flip', seeded: false,
   uid: null,
 };
 let db = null, sample = null, user = null;
@@ -207,6 +224,10 @@ const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
+function LS_MODE() { const m = LS.get('wk_mode', 'flip'); return ['flip', 'write', 'speak'].includes(m) ? m : 'flip'; }
+S.mode = LS_MODE();
+const MODES = [['flip', 'Karteikarten'], ['write', 'Schreiben'], ['speak', 'Sprechen']];
+const modeChips = () => `<div class="chips" role="radiogroup" aria-label="Lernart">${MODES.map(([k, l]) => `<button type="button" role="radio" aria-checked="${S.mode === k}" class="${S.mode === k ? 'on' : ''}" data-act="mode" data-mode="${k}">${l}</button>`).join('')}</div>`;
 
 /* ---------- Datenmodell ----------
    deck: {id, title, subject, created, cards:[card], questions:[question]}
@@ -214,6 +235,36 @@ const LS = {
    question: {id, q, options:[4], answer:0..3, why}
 */
 function newCard(front, back) { return { id: uid('c'), front, back, reps: 0, ease: 2.5, interval: 0, due: Date.now(), lapses: 0, created: Date.now() }; }
+/* Verbkarte: Vorder-/Rückseite werden aus den Formen gebaut, damit Listen und Quiz sie wie jede andere Karte behandeln. */
+function verbCard(inf, past, pp, de) { const c = newCard('', ''); c.kind = 'verb'; c.forms = { inf, past, pp, de }; syncVerb(c); return c; }
+function syncVerb(c) { const f = c.forms; c.front = f.inf + ' – ' + f.de; c.back = f.past + ' · ' + f.pp; }
+const VERB_DECK_ID = 'd_verbs_be_burst';
+const VERBS = [
+  ['be (am, are, is)', 'was/were', 'been', 'sein'],
+  ['bear', 'bore', 'borne/born', '(er-)tragen; geboren'],
+  ['beat', 'beat', 'beaten/beat', '(wiederholt) schlagen'],
+  ['become', 'became', 'become', 'werden'],
+  ['begin', 'began', 'begun', 'beginnen'],
+  ['bend', 'bent', 'bent', 'beugen'],
+  ['bet', 'bet', 'bet', 'wetten'],
+  ['bind', 'bound', 'bound', 'binden'],
+  ['bite', 'bit', 'bitten', 'beißen'],
+  ['bleed', 'bled', 'bled', 'bluten'],
+  ['blow', 'blew', 'blown', 'blasen'],
+  ['break', 'broke', 'broken', '(zer-)brechen'],
+  ['breed', 'bred', 'bred', 'aufziehen, züchten'],
+  ['bring', 'brought', 'brought', 'bringen'],
+  ['build', 'built', 'built', 'bauen'],
+  ['burn', 'burnt/burned', 'burnt/burned', '(ver-)brennen'],
+  ['burst', 'burst', 'burst', 'bersten, platzen'],
+];
+function seedVerbs() {
+  if (S.seeded || !S.loaded) return; S.seeded = true;
+  if (getDeck(VERB_DECK_ID) || LS.get('wk_seed_' + VERB_DECK_ID, false)) return;
+  const d = { id: VERB_DECK_ID, title: 'Unregelmäßige Verben: be – burst', subject: 'Englisch', kind: 'verbs', lang: 'en-US', created: Date.now(), updated: Date.now(), cards: VERBS.map(v => verbCard(...v)), questions: [] };
+  S.decks.unshift(d); saveDeck(d); LS.set('wk_seed_' + VERB_DECK_ID, true);
+  toast('Thema „Unregelmäßige Verben“ angelegt');
+}
 function newQuestion(q, options, answer, why) { return { id: uid('q'), q, options, answer, why: why || '' }; }
 function getDeck(id) { return S.decks.find(d => d.id === id); }
 function allCards() { return S.decks.flatMap(d => d.cards.map(c => ({ c, d }))); }
@@ -245,6 +296,7 @@ function saveDeck(deck) {
 }
 function delDeck(id) {
   S.decks = S.decks.filter(d => d.id !== id);
+  if (id === VERB_DECK_ID) LS.set('wk_seed_' + id, true);
   if (S.storage === 'db') wrapWrite(db.doc(deckPath(id)).delete(), 'Löschen'); else LS.set('wk_decks', S.decks);
 }
 function wrapWrite(p, what) {
@@ -289,7 +341,7 @@ async function connect() {
   render();
 }
 function startLocal(why) {
-  S.storage = 'local'; S.decks = LS.get('wk_decks', []); S.loaded = true;
+  S.storage = 'local'; S.decks = LS.get('wk_decks', []).map(normDeck); S.loaded = true; seedVerbs();
   banner('warn', (why ? why + ' ' : '') + 'Alles wird nur in diesem Browser gespeichert.', 'local', { label: 'Neu verbinden', fn: () => { removeBanner('local'); connect(); } });
   setState('warn', 'nur lokal');
 }
@@ -298,7 +350,7 @@ function startDb() {
   const timer = setTimeout(() => { if (!S.loaded) banner('warn', 'Die Daten sind noch nicht erreichbar. Was du siehst, ist vielleicht nicht aktuell.', 'slow'); }, 10000);
   db.collection(deckPath()).onSnapshot(snap => {
     S.decks = snap.docs.map(d => ({ id: d.id, ...thaw(d.data()) })).map(normDeck).sort((a, b) => (b.updated || 0) - (a.updated || 0));
-    if (!snap.metadata.fromCache) { S.loaded = true; clearTimeout(timer); removeBanner('slow'); setState('ok', 'gespeichert'); }
+    if (!snap.metadata.fromCache) { S.loaded = true; clearTimeout(timer); removeBanner('slow'); setState('ok', 'gespeichert'); seedVerbs(); }
     render();
   }, e => {
     console.warn('db', e); clearTimeout(timer);
@@ -308,7 +360,7 @@ function startDb() {
     render();
   });
 }
-function normDeck(d) { d.cards = Array.isArray(d.cards) ? d.cards : []; d.questions = Array.isArray(d.questions) ? d.questions : []; d.title = String(d.title || 'Ohne Titel'); d.subject = String(d.subject || ''); return d; }
+function normDeck(d) { d.cards = Array.isArray(d.cards) ? d.cards : []; d.questions = Array.isArray(d.questions) ? d.questions : []; d.title = String(d.title || 'Ohne Titel'); d.subject = String(d.subject || ''); d.cards.forEach(c => { if (c.kind === 'verb' && c.forms) syncVerb(c); }); return d; }
 function setState(kind, text) { const el = $('#state'); el.className = 'state ' + kind; $('#stateText').textContent = text; }
 
 /* ---------- Hinweise ---------- */
@@ -351,6 +403,7 @@ function render() {
 }
 function afterRender() {
   if (S.make.phase === 'idle' && S.tab === 'make') { const t = $('#mkText'); if (t) { t.value = S.make.text; } const tp = $('#mkTopic'); if (tp) tp.value = S.make.topic; }
+  const first = $('form[data-form=answer] input'); if (first) first.focus();
 }
 
 function viewHome() {
@@ -402,6 +455,7 @@ function viewDeck() {
     <section class="block stack">
       <div class="row" style="justify-content:space-between"><button class="linkbtn quiet" data-act="back">‹ Alle Themen</button><button class="linkbtn quiet" data-act="edit-deck">Umbenennen</button></div>
       <div><h2>${esc(d.title)}</h2><p class="note">${esc(d.subject || 'Allgemein')} · ${d.cards.length} Karten · ${learned} gelernt${due ? ` · <span style="color:var(--accent);font-weight:500">${due} fällig</span>` : ''}</p></div>
+      ${modeChips()}
       <div class="row">
         <button class="btn primary" data-act="learn-deck" data-id="${d.id}" ${d.cards.length ? '' : 'disabled'}>${due ? `${due} fällige lernen` : 'Alle wiederholen'}</button>
         <button class="btn" data-act="quiz-deck" data-id="${d.id}" ${(d.cards.length >= 4 || d.questions.length) ? '' : 'disabled'}>Quiz</button>
@@ -435,7 +489,9 @@ function viewLearn() {
   return `
     <section class="block stack">
       <h2>Lernen</h2>
-      ${due.length ? `<p class="note">${due.length} ${due.length === 1 ? 'Karte ist' : 'Karten sind'} fällig. Du bewertest nach jeder Karte, wie gut du sie wusstest; danach legt die App den nächsten Termin fest.</p>
+      ${modeChips()}
+      <p class="note">${S.mode === 'flip' ? 'Karte ansehen, umdrehen, selbst bewerten.' : S.mode === 'write' ? 'Du tippst die Antwort ein, die App prüft sie.' : 'Du sprichst die Antwort ins Mikrofon, die App prüft sie.'}</p>
+      ${due.length ? `<p class="note">${due.length} ${due.length === 1 ? 'Karte ist' : 'Karten sind'} fällig. Nach jeder Karte legt die App den nächsten Termin fest.</p>
         <button class="btn primary wide" data-act="learn-all">Alle fälligen lernen</button>` :
         `<p class="note">${allCards().length ? 'Gerade ist nichts fällig. Du kannst ein Thema trotzdem wiederholen.' : 'Lege zuerst Karten an oder erzeuge welche mit Claude.'}</p>`}
       ${byDeck.length ? `<div class="list">${byDeck.map(x => `<button class="item" data-act="learn-deck" data-id="${x.d.id}" ${x.d.cards.length ? '' : 'disabled'}><span class="t">${esc(x.d.title)}<small>${x.d.cards.length} Karten</small></span><span class="d ${x.n ? 'due' : ''}">${x.n ? x.n + ' fällig' : 'wiederholen'}</span><span class="chev">›</span></button>`).join('')}</div>` : ''}
@@ -449,9 +505,66 @@ function startSession(deckId) {
   if (!cards.length && deck) cards = deck.cards.slice();
   if (!cards.length) { toast('Keine Karten zum Lernen.'); return; }
   cards = shuffle(cards.slice()).slice(0, 60);
-  S.session = { deckId, queue: cards.map(c => c.id), total: cards.length, done: 0, flipped: false, again: {}, grades: [0, 0, 0, 0], finished: false };
+  S.session = { deckId, mode: S.mode, queue: cards.map(c => c.id), total: cards.length, done: 0, flipped: false, again: {}, grades: [0, 0, 0, 0], finished: false, answer: null, heard: '', listening: false, speechErr: null };
   render();
 }
+/* --- Antworten prüfen (Schreiben und Sprechen) --- */
+const normA = t => String(t || '').toLowerCase().replace(/ß/g, 'ss').replace(/\(.*?\)/g, ' ').replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+const altsA = t => String(t || '').split(/[\/,;]| oder /).map(normA).filter(Boolean);
+function parts(c) { return c.kind === 'verb' && c.forms ? [{ label: 'Simple Past', exp: c.forms.past }, { label: 'Past Participle', exp: c.forms.pp }] : [{ label: 'Antwort', exp: c.back }]; }
+function matchTyped(exp, got) {
+  const E = altsA(exp), G = altsA(got); if (!G.length) return false;
+  if (G.every(g => E.includes(g))) return true;
+  const T = normA(got).split(' '); return T.length > 1 && T.every(t => E.includes(t));
+}
+function matchSpoken(exp, said) { const T = ' ' + normA(said) + ' '; return altsA(exp).some(e => T.includes(' ' + e + ' ')); }
+function finishCheck(c, ps) {
+  const s = S.session, okN = ps.filter(x => x.ok).length;
+  s.answer = { parts: ps, ok: okN === ps.length, partial: okN > 0 && okN < ps.length, revealed: false };
+  s.flipped = true; render();
+}
+function checkTyped(f) {
+  const s = S.session, cur = s && findCard(s.queue[0]); if (!cur) return;
+  const ps = parts(cur.c).map((x, i) => { const got = (f.elements['a' + i].value || '').trim(); return { ...x, got, ok: matchTyped(x.exp, got) }; });
+  if (ps.every(x => !x.got)) return;
+  finishCheck(cur.c, ps);
+}
+function checkSpoken(c, candidates) {
+  let best = null;
+  for (const said of candidates) { const ps = parts(c).map(x => ({ ...x, got: said, ok: matchSpoken(x.exp, said) })); const n = ps.filter(x => x.ok).length; if (!best || n > best.n) best = { n, ps, said }; }
+  if (!best) return;
+  S.session.heard = best.said; finishCheck(c, best.ps);
+}
+function reveal() { const s = S.session, cur = s && findCard(s.queue[0]); if (!cur) return; s.answer = { parts: parts(cur.c).map(x => ({ ...x, got: '', ok: false })), ok: false, partial: false, revealed: true }; s.flipped = true; render(); }
+function nextAfterAnswer() { const s = S.session; if (!s || !s.answer) return; const a = s.answer; doGrade(a.ok ? 2 : a.partial ? 1 : 0); }
+/* --- Spracherkennung --- */
+let rec = null;
+const SRec = () => window.SpeechRecognition || window.webkitSpeechRecognition || null;
+const speechLang = (c, d) => d.lang || (c.kind === 'verb' ? 'en-US' : 'de-DE');
+const SPEECH_ERR = { nosupport: 'Spracherkennung gibt es in diesem Browser nicht. Tippe die Antwort stattdessen.', 'not-allowed': 'Kein Zugriff aufs Mikrofon. Erlaube es für diese Seite, oder nutze „Schreiben“ und das Mikrofon deiner Tastatur.', 'service-not-allowed': 'Die Spracherkennung ist hier gesperrt. Nutze „Schreiben“ und das Mikrofon deiner Tastatur.', 'no-speech': 'Nichts gehört. Tippe noch einmal auf das Mikrofon und sprich deutlich.', 'audio-capture': 'Kein Mikrofon gefunden.', network: 'Die Spracherkennung braucht eine Internetverbindung.', start: 'Das Mikrofon ließ sich nicht starten.' };
+function listen() {
+  const s = S.session; if (!s || s.finished || s.answer) return;
+  if (rec) { try { rec.stop(); } catch {} return; }
+  const SR = SRec(); if (!SR) { s.speechErr = 'nosupport'; render(); return; }
+  const cur = findCard(s.queue[0]); if (!cur) return;
+  const r = new SR(); rec = r; r.lang = speechLang(cur.c, cur.d); r.interimResults = true; r.maxAlternatives = 5; r.continuous = false;
+  let finals = [];
+  s.listening = true; s.heard = ''; s.speechErr = null; render();
+  r.onresult = e => {
+    let interim = ''; finals = [];
+    for (const res of Array.from(e.results)) { if (res.isFinal) finals.push(Array.from(res).map(a => a.transcript)); else interim += res[0].transcript; }
+    s.heard = finals.length ? finals.map(f => f[0]).join(' ') : interim;
+    const h = $('#heard'); if (h) h.textContent = s.heard;
+  };
+  r.onerror = e => { if (e.error !== 'aborted') s.speechErr = e.error; };
+  r.onend = () => {
+    if (rec === r) rec = null; s.listening = false;
+    if (finals.length) { const cands = [finals.map(f => f[0]).join(' ')]; finals.forEach(f => f.forEach(a => { if (!cands.includes(a)) cands.push(a); })); checkSpoken(cur.c, cands); }
+    else { if (!s.speechErr && !s.heard) s.speechErr = 'no-speech'; render(); }
+  };
+  try { r.start(); } catch (e) { rec = null; s.listening = false; s.speechErr = 'start'; render(); }
+}
+function stopListening() { if (rec) { try { rec.abort(); } catch {} rec = null; } }
 function findCard(id) { for (const d of S.decks) { const c = d.cards.find(x => x.id === id); if (c) return { c, d }; } return null; }
 function viewSession() {
   const s = S.session;
@@ -460,14 +573,19 @@ function viewSession() {
   if (!cur) { s.queue.shift(); if (!s.queue.length) { s.finished = true; } return s.queue.length ? viewSession() : viewSessionDone(); }
   const { c, d } = cur;
   const pct = Math.round(100 * s.done / s.total);
+  const head = `<div class="topline"><span>${esc(d.title)}</span><span>${s.done}/${s.total}</span><button class="linkbtn" data-act="quit">Beenden</button></div>
+      <div class="progress"><i style="width:${pct}%"></i></div>`;
+  const isVerb = c.kind === 'verb' && c.forms;
+  const front = isVerb ? `<span class="hint">Infinitiv</span><div class="q">${esc(c.forms.inf)}</div><p class="note">${esc(c.forms.de)}</p>` : `<span class="hint">Frage</span><div class="q">${esc(c.front)}</div>`;
+  const back = isVerb ? `<span class="hint">Simple Past · Past Participle</span><div class="a">${esc(c.forms.past)}<br>${esc(c.forms.pp)}</div>` : `<span class="hint">Antwort</span><div class="a">${esc(c.back)}</div>`;
+  if (s.mode !== 'flip') return viewAnswerSession(s, c, d, head, front, isVerb);
   return `
     <section class="block stack study">
-      <div class="topline"><span>${esc(d.title)}</span><span>${s.done}/${s.total}</span><button class="linkbtn" data-act="quit">Beenden</button></div>
-      <div class="progress"><i style="width:${pct}%"></i></div>
+      ${head}
       <button type="button" class="flip ${s.flipped ? 'flipped' : ''}" id="flip" data-act="flip" aria-label="Karte umdrehen">
         <div class="inner">
-          <div class="face front"><span class="hint">Frage</span><div class="q">${esc(c.front)}</div><p class="note">Antippen zum Umdrehen</p></div>
-          <div class="face back"><span class="hint">Antwort</span><div class="a">${esc(c.back)}</div></div>
+          <div class="face front">${front}<p class="note">Antippen zum Umdrehen</p></div>
+          <div class="face back">${back}</div>
         </div>
       </button>
       ${s.flipped ? `<div class="grades">
@@ -478,6 +596,44 @@ function viewSession() {
       </div>` : `<button class="btn wide" data-act="flip">Antwort zeigen</button>`}
     </section>`;
 }
+/* Schreiben und Sprechen: gleiche Aufgabe, anderer Eingabeweg */
+function viewAnswerSession(s, c, d, head, front, isVerb) {
+  const ps = parts(c), a = s.answer;
+  let body;
+  if (a) {
+    body = `<div class="result ${a.revealed ? '' : a.ok ? 'good' : a.partial ? 'half' : 'bad'}">
+      <span class="hint">${a.revealed ? 'Lösung' : a.ok ? 'Richtig' : a.partial ? 'Teilweise richtig' : 'Leider nicht'}</span>
+      ${a.parts.map(x => `<div class="rline"><span class="lbl">${esc(x.label)}</span><span class="exp">${esc(x.exp)}</span>${!a.revealed && !x.ok && x.got && s.mode === 'write' ? `<span class="got">du: ${esc(x.got)}</span>` : ''}</div>`).join('')}
+      ${s.mode === 'speak' && s.heard && !a.revealed ? `<p class="note">Verstanden: „${esc(s.heard)}“</p>` : ''}
+    </div>
+    ${a.revealed ? `<div class="grades">
+        <button class="btn" data-act="grade" data-g="0">Nochmal<small>${previewInterval(c, 0)}</small></button>
+        <button class="btn" data-act="grade" data-g="1">Schwer<small>${previewInterval(c, 1)}</small></button>
+        <button class="btn primary" data-act="grade" data-g="2">Gut<small>${previewInterval(c, 2)}</small></button>
+        <button class="btn" data-act="grade" data-g="3">Leicht<small>${previewInterval(c, 3)}</small></button>
+      </div>` : a.ok ? `<div class="row"><button class="btn primary" data-act="ans-next">Weiter<small class="sub">Gut · ${previewInterval(c, 2)}</small></button><button class="btn" data-act="grade" data-g="3">War leicht<small class="sub">${previewInterval(c, 3)}</small></button></div>`
+      : `<div class="row"><button class="btn primary" data-act="ans-next">Weiter<small class="sub">${a.partial ? 'Schwer' : 'Nochmal'} · ${previewInterval(c, a.partial ? 1 : 0)}</small></button><button class="btn" data-act="grade" data-g="2">War richtig</button></div>`}`;
+  } else if (s.mode === 'write') {
+    body = `<form data-form="answer" class="stack" autocomplete="off">
+      ${ps.map((x, i) => `<div class="field"><label for="ans${i}">${esc(x.label)}</label><input type="text" id="ans${i}" name="a${i}" lang="${isVerb ? 'en' : ''}" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="${i === ps.length - 1 ? 'done' : 'next'}"></div>`).join('')}
+      <div class="row"><button class="btn primary" type="submit">Prüfen</button><button type="button" class="btn ghost" data-act="reveal">Antwort zeigen</button></div>
+    </form>`;
+  } else {
+    const err = s.speechErr ? SPEECH_ERR[s.speechErr] || ('Spracherkennung: ' + s.speechErr) : '';
+    body = `<div class="speak">
+      <button type="button" class="mic ${s.listening ? 'live' : ''}" data-act="listen" aria-pressed="${s.listening}" aria-label="${s.listening ? 'Aufnahme beenden' : 'Antwort sprechen'}"><svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path fill="currentColor" d="M12 15a4 4 0 0 0 4-4V6a4 4 0 1 0-8 0v5a4 4 0 0 0 4 4Zm6-4a6 6 0 0 1-5 5.92V20h3v2H8v-2h3v-3.08A6 6 0 0 1 6 11h2a4 4 0 1 0 8 0h2Z"/></svg></button>
+      <p class="note" id="heard">${s.listening ? (s.heard ? esc(s.heard) : 'Ich höre … sprich jetzt') : (s.heard ? esc(s.heard) : (isVerb ? 'Antippen und beide Formen sprechen, z. B. „was, been“' : 'Antippen und die Antwort sprechen'))}</p>
+      ${err ? `<p class="form-err">${esc(err)}</p>` : ''}
+      <div class="row" style="justify-content:center"><button type="button" class="btn ghost" data-act="reveal">Antwort zeigen</button><button type="button" class="btn ghost" data-act="mode-write">Lieber tippen</button></div>
+    </div>`;
+  }
+  return `
+    <section class="block stack study">
+      ${head}
+      <div class="face still">${front}</div>
+      ${body}
+    </section>`;
+}
 function doGrade(g) {
   const s = S.session; if (!s || !s.flipped) return;
   const cur = findCard(s.queue.shift()); if (!cur) { render(); return; }
@@ -485,7 +641,7 @@ function doGrade(g) {
   if (g === 0) { s.again[cur.c.id] = (s.again[cur.c.id] || 0) + 1; s.queue.splice(Math.min(s.queue.length, 3), 0, cur.c.id); }
   else s.done++;
   saveDeck(cur.d);
-  s.flipped = false;
+  s.flipped = false; s.answer = null; s.heard = ''; s.speechErr = null;
   if (!s.queue.length) s.finished = true;
   render();
 }
@@ -520,7 +676,7 @@ function buildQuiz(decks, n) {
       const others = shuffle(pool.filter(x => x.c !== c && x.c.back !== c.back && x.d === d).map(x => x.c.back));
       if (others.length < 3) continue;
       const opts = shuffle([c.back, ...others.slice(0, 3)]);
-      items.push({ kind: 'c', deck: d, q: c.front, options: opts, answer: opts.indexOf(c.back), why: '', ref: c });
+      items.push({ kind: 'c', deck: d, q: c.kind === 'verb' && c.forms ? `Simple Past und Past Participle von „${c.forms.inf}“ (${c.forms.de})?` : c.front, options: opts, answer: opts.indexOf(c.back), why: '', ref: c });
     }
   }
   return shuffle(items).slice(0, n);
@@ -702,6 +858,7 @@ function openDeckDialog(deck) {
   });
 }
 function openCardDialog(deck, card) {
+  if ((card && card.kind === 'verb' && card.forms) || (!card && deck.kind === 'verbs')) return openVerbDialog(deck, card);
   openModal(`<h3>${card ? 'Karte bearbeiten' : 'Neue Karte'}</h3>
     <div class="field"><label for="cFront">Vorderseite (Frage oder Begriff)</label><textarea id="cFront" name="front" style="min-height:70px">${esc(card ? card.front : '')}</textarea></div>
     <div class="field"><label for="cBack">Rückseite (Antwort)</label><textarea id="cBack" name="back" style="min-height:70px">${esc(card ? card.back : '')}</textarea></div>
@@ -709,6 +866,20 @@ function openCardDialog(deck, card) {
     const front = f.elements.front.value.trim(), back = f.elements.back.value.trim();
     if (!front || !back) { modalError('Beide Seiten brauchen Text.'); return; }
     if (card) { card.front = front; card.back = back; } else deck.cards.push(newCard(front, back));
+    saveDeck(deck); closeModal(); render();
+  });
+  modalDelete = card ? () => { deck.cards = deck.cards.filter(c => c.id !== card.id); saveDeck(deck); render(); } : null;
+}
+function openVerbDialog(deck, card) {
+  const f0 = card ? card.forms : { inf: '', past: '', pp: '', de: '' };
+  const fld = (k, label, hint) => `<div class="field"><label for="v_${k}">${label}</label><input id="v_${k}" name="${k}" type="text" value="${esc(f0[k])}" placeholder="${hint}" autocapitalize="off" autocorrect="off" spellcheck="false"></div>`;
+  openModal(`<h3>${card ? 'Verb bearbeiten' : 'Neues Verb'}</h3>
+    ${fld('inf', 'Infinitiv', 'z. B. go')}${fld('past', 'Simple Past', 'z. B. went')}${fld('pp', 'Past Participle', 'z. B. gone')}${fld('de', 'Deutsch', 'z. B. gehen')}
+    <p class="note">Mehrere gültige Formen mit Schrägstrich trennen, z. B. „burnt/burned“.</p>
+    ${footer('Speichern', card ? 'Karte löschen' : '')}`, f => {
+    const v = {}; for (const k of ['inf', 'past', 'pp', 'de']) v[k] = f.elements[k].value.trim();
+    if (!v.inf || !v.past || !v.pp) { modalError('Infinitiv, Simple Past und Past Participle ausfüllen.'); return; }
+    if (card) { card.forms = v; syncVerb(card); } else deck.cards.push(verbCard(v.inf, v.past, v.pp, v.de));
     saveDeck(deck); closeModal(); render();
   });
   modalDelete = card ? () => { deck.cards = deck.cards.filter(c => c.id !== card.id); saveDeck(deck); render(); } : null;
@@ -757,9 +928,14 @@ const actions = {
   'edit-question'(el) { const d = getDeck(S.screen.id), q = d && d.questions.find(x => x.id === el.dataset.id); if (q) openQuestionDialog(d, q); },
   'learn-all'() { startSession(null); },
   'learn-deck'(el) { startSession(el.dataset.id); },
-  flip() { const s = S.session; if (!s || s.finished) return; s.flipped = !s.flipped; render(); },
+  flip() { const s = S.session; if (!s || s.finished || s.mode !== 'flip') return; s.flipped = !s.flipped; render(); },
   grade(el) { doGrade(+el.dataset.g); },
-  quit() { S.session = null; S.quiz = null; render(); },
+  quit() { stopListening(); S.session = null; S.quiz = null; render(); },
+  mode(el) { S.mode = el.dataset.mode; LS.set('wk_mode', S.mode); render(); },
+  'mode-write'() { stopListening(); const s = S.session; if (s) { s.mode = 'write'; s.speechErr = null; s.listening = false; render(); } },
+  reveal() { stopListening(); reveal(); },
+  listen() { listen(); },
+  'ans-next'() { nextAfterAnswer(); },
   'quiz-all'() { startQuiz(null); },
   'quiz-deck'(el) { startQuiz(el.dataset.id); },
   'quiz-pick'(el) { quizPick(+el.dataset.i); },
@@ -784,7 +960,9 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('submit', e => {
   const f = e.target.closest('form[data-form]'); if (!f) return;
-  e.preventDefault(); if (f.dataset.form === 'modal' && modalSubmit) modalSubmit(f);
+  e.preventDefault();
+  if (f.dataset.form === 'modal' && modalSubmit) modalSubmit(f);
+  else if (f.dataset.form === 'answer') checkTyped(f);
 });
 document.addEventListener('input', e => {
   const t = e.target, b = t.dataset && t.dataset.bind; if (!b) return;
@@ -807,8 +985,9 @@ document.addEventListener('change', e => {
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && !$('#modal').hidden) { closeModal(); return; }
   if (S.session && !S.session.finished && !e.target.closest('input,textarea,select')) {
-    if (e.key === ' ' || e.key === 'Enter') { if (e.target.closest('[data-act]')) return; e.preventDefault(); actions.flip(); }
-    if (S.session.flipped && ['1', '2', '3', '4'].includes(e.key)) { doGrade(+e.key - 1); }
+    const s = S.session;
+    if (e.key === ' ' || e.key === 'Enter') { if (e.target.closest('[data-act]')) return; e.preventDefault(); if (s.mode === 'flip') actions.flip(); else if (s.answer && !s.answer.revealed) nextAfterAnswer(); else if (s.mode === 'speak' && !s.answer) listen(); }
+    if (s.flipped && (s.mode === 'flip' || (s.answer && s.answer.revealed)) && ['1', '2', '3', '4'].includes(e.key)) { doGrade(+e.key - 1); }
   }
   if (S.quiz && !S.quiz.finished && !e.target.closest('input,textarea,select')) {
     if (S.quiz.picked === null && ['1', '2', '3', '4'].includes(e.key)) quizPick(+e.key - 1);
@@ -817,6 +996,8 @@ document.addEventListener('keydown', e => {
 });
 
 (window.claude && claude.hot && claude.hot.ready) ? claude.hot.ready(boot) : boot((window.claude && claude.hot && claude.hot.data) || {});
+/* Zugang für automatische Tests */
+window.__wk = { get S() { return S; }, findCard, checkSpoken };
 })();
 </script>
 </body>
