@@ -115,7 +115,9 @@ input:focus-visible,textarea:focus-visible,select:focus-visible,button:focus-vis
 .face.back{transform:rotateY(180deg)}
 .face .q{font-family:var(--display);font-size:24px;font-weight:500;line-height:1.3;overflow-wrap:anywhere;white-space:pre-wrap}
 .face .a{font-size:19px;line-height:1.4;overflow-wrap:anywhere;white-space:pre-wrap}
-.face .hint{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:500}
+.face .hint{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:500;display:flex;align-items:center;gap:8px}
+.spk{border:0;background:var(--soft);color:var(--muted);width:28px;height:28px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;padding:0;cursor:pointer}
+.spk svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .grades{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
 .grades button{display:flex;flex-direction:column;gap:2px;min-height:52px;padding:6px}
 .grades button small{font-weight:400;font-size:12px;color:var(--muted)}
@@ -230,7 +232,7 @@ const S = {
   mode: 'flip', seeded: false,
   uid: null,
 };
-let db = null, sample = null, user = null;
+let db = null, sample = null, user = null, dict = null, tts = null; /* dict: Diktat des Viewers, tts: Vorlesen */
 
 /* ---------- Lokaler Fallback ---------- */
 const LS = {
@@ -350,8 +352,8 @@ async function connect() {
   try {
     /* Die Brücke zum Viewer ist manchmal erst kurz nach dem ersten Bild da: bis zu 6 s darauf warten */
     for (let i = 0; i < 30 && !(window.claude && typeof claude.use === 'function'); i++) await wait(200);
-    const [d, s, u] = await Promise.all([use('db'), use('sample'), use('user')]);
-    db = d; sample = s; user = u;
+    const [d, s, u, di, t] = await Promise.all([use('db'), use('sample'), use('user'), use('dictation'), use('tts')]);
+    db = d; sample = s; user = u; dict = di; tts = t;
     S.ai = !!sample; render();
     if (!db) { offline(window.claude ? 'Die Datenbank ist in dieser Ansicht nicht verfügbar.' : 'Die Seite läuft außerhalb des Claude-Viewers.'); return; }
     let id = null;
@@ -460,8 +462,8 @@ function render() {
   afterRender();
 }
 function afterRender() {
-  if (S.make.phase === 'idle' && S.tab === 'make') { const t = $('#mkText'); if (t) { t.value = S.make.text; } const tp = $('#mkTopic'); if (tp) tp.value = S.make.topic; }
-  const first = $('form[data-form=answer] input'); if (first) first.focus();
+  if (S.make.phase === 'idle' && S.tab === 'make') { const t = $('#mkText'); if (t) { t.value = S.make.text; } const tp = $('#mkTopic'); if (tp) tp.value = S.make.topic; const ti = $('#impText'); if (ti) ti.value = S.make.imp || ''; }
+  const first = $('form[data-form=answer] input, form[data-form=spoken] input'); if (first) first.focus();
 }
 
 function viewHome() {
@@ -595,18 +597,45 @@ function checkSpoken(c, candidates) {
 }
 function reveal() { const s = S.session, cur = s && findCard(s.queue[0]); if (!cur) return; s.answer = { parts: parts(cur.c).map(x => ({ ...x, got: '', ok: false })), ok: false, partial: false, revealed: true }; s.flipped = true; render(); }
 function nextAfterAnswer() { const s = S.session; if (!s || !s.answer) return; const a = s.answer; doGrade(a.ok ? 2 : a.partial ? 1 : 0); }
-/* --- Spracherkennung --- */
-let rec = null;
+/* --- Spracheingabe: 1. Diktat des Claude-Viewers, 2. Spracherkennung des Browsers, 3. Mikrofon der Tastatur in ein Textfeld --- */
+let rec = null, dictWired = false, dictCur = null, dictFinal = '';
 const SRec = () => window.SpeechRecognition || window.webkitSpeechRecognition || null;
 const speechLang = (c, d) => d.lang || (c.kind === 'verb' ? 'en-US' : 'de-DE');
-const SPEECH_ERR = { nosupport: 'Spracherkennung gibt es in diesem Browser nicht. Tippe die Antwort stattdessen.', 'not-allowed': 'Kein Zugriff aufs Mikrofon. Erlaube es für diese Seite, oder nutze „Schreiben“ und das Mikrofon deiner Tastatur.', 'service-not-allowed': 'Die Spracherkennung ist hier gesperrt. Nutze „Schreiben“ und das Mikrofon deiner Tastatur.', 'no-speech': 'Nichts gehört. Tippe noch einmal auf das Mikrofon und sprich deutlich.', 'audio-capture': 'Kein Mikrofon gefunden.', network: 'Die Spracherkennung braucht eine Internetverbindung.', start: 'Das Mikrofon ließ sich nicht starten.' };
+const micBlocked = () => LS.get('wk_micblocked', false);
+const canMic = () => !micBlocked() && (!!dict || !!SRec());
+const SPEECH_ERR = { nosupport: 'Spracherkennung gibt es hier nicht. Sprich stattdessen über das Mikrofon deiner Tastatur ins Feld.', 'not-allowed': 'Diese Ansicht gibt das Mikrofon nicht frei. Sprich stattdessen über das Mikrofon deiner Tastatur ins Feld.', 'service-not-allowed': 'Die Spracherkennung ist hier gesperrt. Sprich stattdessen über das Mikrofon deiner Tastatur ins Feld.', not_granted: 'Du hast das Diktat abgelehnt. Sprich stattdessen über das Mikrofon deiner Tastatur ins Feld.', 'no-speech': 'Nichts gehört. Tippe noch einmal auf das Mikrofon und sprich deutlich.', 'audio-capture': 'Kein Mikrofon gefunden.', network: 'Die Spracherkennung braucht eine Internetverbindung.', start: 'Das Mikrofon ließ sich nicht starten.' };
+const BLOCKING = new Set(['not-allowed', 'service-not-allowed', 'not_granted', 'audio-capture', 'nosupport']);
+function micFail(code) { const s = S.session; if (!s) return; s.listening = false; s.speechErr = code; if (BLOCKING.has(code)) LS.set('wk_micblocked', true); render(); }
+function wireDict() {
+  if (dictWired || !dict) return; dictWired = true;
+  try {
+    dict.onPartial(({ text }) => { const s = S.session; if (!s) return; s.heard = (dictFinal + ' ' + (text || '')).trim(); const h = $('#heard'); if (h) h.textContent = s.heard; });
+    dict.onFinal(({ text }) => { dictFinal = (dictFinal + ' ' + (text || '')).trim(); const s = S.session; if (s) { s.heard = dictFinal; const h = $('#heard'); if (h) h.textContent = s.heard; } });
+    dict.onState(({ state }) => {
+      const s = S.session; if (!s) return;
+      if (state === 'listening') { s.listening = true; render(); return; }
+      if (state === 'idle' && s.listening) {
+        s.listening = false;
+        if (dictFinal && dictCur) checkSpoken(dictCur.c, [dictFinal]); else { s.speechErr = 'no-speech'; render(); }
+        dictFinal = ''; dictCur = null;
+      }
+    });
+  } catch (e) { console.warn('dictation wiring', e); }
+}
 function listen() {
   const s = S.session; if (!s || s.finished || s.answer) return;
-  if (rec) { try { rec.stop(); } catch {} return; }
-  const SR = SRec(); if (!SR) { s.speechErr = 'nosupport'; render(); return; }
   const cur = findCard(s.queue[0]); if (!cur) return;
+  if (dict) {
+    wireDict();
+    if (s.listening) { dict.stop().catch(() => {}); return; }
+    dictCur = cur; dictFinal = ''; s.heard = ''; s.speechErr = null;
+    dict.start().catch(e => { const code = (e && e.code) || 'start'; if (code === 'dismissed') { s.listening = false; render(); return; } micFail(code); });
+    return;
+  }
+  if (rec) { try { rec.stop(); } catch {} return; }
+  const SR = SRec(); if (!SR) { micFail('nosupport'); return; }
   const r = new SR(); rec = r; r.lang = speechLang(cur.c, cur.d); r.interimResults = true; r.maxAlternatives = 5; r.continuous = false;
-  let finals = [];
+  let finals = [], errCode = null;
   s.listening = true; s.heard = ''; s.speechErr = null; render();
   r.onresult = e => {
     let interim = ''; finals = [];
@@ -614,15 +643,19 @@ function listen() {
     s.heard = finals.length ? finals.map(f => f[0]).join(' ') : interim;
     const h = $('#heard'); if (h) h.textContent = s.heard;
   };
-  r.onerror = e => { if (e.error !== 'aborted') s.speechErr = e.error; };
+  r.onerror = e => { if (e.error !== 'aborted') errCode = e.error; };
   r.onend = () => {
     if (rec === r) rec = null; s.listening = false;
     if (finals.length) { const cands = [finals.map(f => f[0]).join(' ')]; finals.forEach(f => f.forEach(a => { if (!cands.includes(a)) cands.push(a); })); checkSpoken(cur.c, cands); }
-    else { if (!s.speechErr && !s.heard) s.speechErr = 'no-speech'; render(); }
+    else micFail(errCode || 'no-speech');
   };
-  try { r.start(); } catch (e) { rec = null; s.listening = false; s.speechErr = 'start'; render(); }
+  try { r.start(); } catch (e) { rec = null; micFail('start'); }
 }
-function stopListening() { if (rec) { try { rec.abort(); } catch {} rec = null; } }
+function stopListening() { if (rec) { try { rec.abort(); } catch {} rec = null; } if (dict && S.session && S.session.listening) { dict.stop().catch(() => {}); } }
+/* Tastatur-Diktat: das Feld wird wie Gesprochenes geprüft */
+function checkSpokenField(f) { const s = S.session, cur = s && findCard(s.queue[0]); if (!cur) return; const v = (f.elements.spoken.value || '').trim(); if (!v) return; checkSpoken(cur.c, [v]); }
+/* Vorlesen in Claude-Stimme, wenn der Viewer es anbietet */
+function say(text, lang) { if (!tts || !text) return; tts.speak(text, lang ? { language: lang } : {}).catch(e => { if (e && e.code === 'not_granted') { tts = null; render(); } }); }
 function findCard(id) { for (const d of S.decks) { const c = d.cards.find(x => x.id === id); if (c) return { c, d }; } return null; }
 function viewSession() {
   const s = S.session;
@@ -634,8 +667,9 @@ function viewSession() {
   const head = `<div class="topline"><span>${esc(d.title)}</span><span>${s.done}/${s.total}</span><button class="linkbtn" data-act="quit">Beenden</button></div>
       <div class="progress"><i style="width:${pct}%"></i></div>`;
   const isVerb = c.kind === 'verb' && c.forms;
-  const front = isVerb ? `<span class="hint">Infinitiv</span><div class="q">${esc(c.forms.inf)}</div><p class="note">${esc(c.forms.de)}</p>` : `<span class="hint">Frage</span><div class="q">${esc(c.front)}</div>`;
-  const back = isVerb ? `<span class="hint">Simple Past · Past Participle</span><div class="a">${esc(c.forms.past)}<br>${esc(c.forms.pp)}</div>` : `<span class="hint">Antwort</span><div class="a">${esc(c.back)}</div>`;
+  const spk = (text, lang) => tts ? `<span role="button" tabindex="0" class="spk" data-act="say" data-text="${esc(text)}" ${lang ? `data-lang="${lang}"` : ''} aria-label="Vorlesen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4zM16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/></svg></span>` : '';
+  const front = isVerb ? `<span class="hint">Infinitiv ${spk(c.forms.inf, 'en')}</span><div class="q">${esc(c.forms.inf)}</div><p class="note">${esc(c.forms.de)}</p>` : `<span class="hint">Frage ${spk(c.front)}</span><div class="q">${esc(c.front)}</div>`;
+  const back = isVerb ? `<span class="hint">Simple Past · Past Participle ${spk(c.forms.past.split('/')[0] + ', ' + c.forms.pp.split('/')[0], 'en')}</span><div class="a">${esc(c.forms.past)}<br>${esc(c.forms.pp)}</div>` : `<span class="hint">Antwort ${spk(c.back)}</span><div class="a">${esc(c.back)}</div>`;
   if (s.mode !== 'flip') return viewAnswerSession(s, c, d, head, front, isVerb);
   return `
     <section class="block stack study">
@@ -678,12 +712,18 @@ function viewAnswerSession(s, c, d, head, front, isVerb) {
     </form>`;
   } else {
     const err = s.speechErr ? SPEECH_ERR[s.speechErr] || ('Spracherkennung: ' + s.speechErr) : '';
-    body = `<div class="speak">
+    if (canMic()) body = `<div class="speak">
       <button type="button" class="mic ${s.listening ? 'live' : ''}" data-act="listen" aria-pressed="${s.listening}" aria-label="${s.listening ? 'Aufnahme beenden' : 'Antwort sprechen'}"><svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path fill="currentColor" d="M12 15a4 4 0 0 0 4-4V6a4 4 0 1 0-8 0v5a4 4 0 0 0 4 4Zm6-4a6 6 0 0 1-5 5.92V20h3v2H8v-2h3v-3.08A6 6 0 0 1 6 11h2a4 4 0 1 0 8 0h2Z"/></svg></button>
       <p class="note" id="heard">${s.listening ? (s.heard ? esc(s.heard) : 'Ich höre … sprich jetzt') : (s.heard ? esc(s.heard) : (isVerb ? 'Antippen und beide Formen sprechen, z. B. „was, been“' : 'Antippen und die Antwort sprechen'))}</p>
       ${err ? `<p class="form-err">${esc(err)}</p>` : ''}
       <div class="row" style="justify-content:center"><button type="button" class="btn ghost" data-act="reveal">Antwort zeigen</button><button type="button" class="btn ghost" data-act="mode-write">Lieber tippen</button></div>
     </div>`;
+    else body = `<form data-form="spoken" class="stack" autocomplete="off">
+      <div class="field"><label for="spoken">Gesprochene Antwort</label><input type="text" id="spoken" name="spoken" lang="${isVerb ? 'en' : ''}" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="${isVerb ? 'z. B. was been' : 'Antwort'}"></div>
+      <p class="note">${micBlocked() ? 'Diese Ansicht gibt der Seite kein Mikrofon. ' : ''}Tippe ins Feld, dann auf das Mikrofon deiner Tastatur, und sprich ${isVerb ? 'beide Formen' : 'die Antwort'}. Die App prüft das Gesprochene.</p>
+      ${err && !micBlocked() ? `<p class="form-err">${esc(err)}</p>` : ''}
+      <div class="row"><button class="btn primary" type="submit">Prüfen</button><button type="button" class="btn ghost" data-act="reveal">Antwort zeigen</button>${micBlocked() ? `<button type="button" class="btn ghost" data-act="mic-retry">Mikrofon erneut versuchen</button>` : ''}</div>
+    </form>`;
   }
   return `
     <section class="block stack study">
@@ -782,7 +822,7 @@ function quizNext() { const z = S.quiz; if (!z || z.picked === null) return; z.i
 function viewMake() {
   const m = S.make;
   const targetOpts = `<option value="">Neues Thema</option>${S.decks.map(d => `<option value="${d.id}" ${m.target === d.id ? 'selected' : ''}>${esc(d.title)}</option>`).join('')}`;
-  if (S.ai === false) return `<section class="block stack"><h2>Erzeugen</h2><div class="empty"><h3>Claude ist hier nicht verfügbar</h3><p>Öffne die Seite angemeldet auf claude.ai, dann kannst du aus Texten Karten und Fragen erzeugen lassen. Themen und Karten von Hand anlegen geht trotzdem.</p></div></section>`;
+  if (S.ai === false) return `<section class="block stack"><h2>Erzeugen</h2><p class="note">Claude ist in dieser Ansicht nicht erreichbar, darum fehlt hier das Erzeugen aus Text. Eine Liste einfügen geht immer.</p></section>${viewImport()}`;
   if (m.phase === 'busy') return `<section class="block stack"><h2>Erzeugen</h2><div class="card stack"><p><span class="spinner"></span> Claude liest den Text und schreibt Karten und Fragen …</p><div class="row end"><button class="btn ghost" data-act="make-cancel">Abbrechen</button></div></div></section>`;
   if (m.phase === 'draft' && m.draft) return viewDraft();
   return `
@@ -797,7 +837,53 @@ function viewMake() {
         <div class="field" style="width:140px"><label for="mkCount">Anzahl Karten</label><select id="mkCount">${[5, 10, 15, 25].map(n => `<option value="${n}" ${m.count === n ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
       </div>
       <button class="btn primary wide" data-act="make-go">Karten und Fragen erzeugen</button>
+    </section>
+    ${viewImport()}`;
+}
+/* Liste einfügen: braucht kein Claude. Eine Zeile pro Karte. */
+function viewImport() {
+  const rows = parseImport(S.make.imp || '');
+  return `
+    <section class="block stack">
+      <h3>Liste einfügen</h3>
+      <p class="note">Eine Zeile pro Karte: <b>Frage – Antwort</b> (Trennzeichen –, =, ; oder Tab). Unregelmäßige Verben mit drei oder vier Teilen: <b>go | went | gone | gehen</b>.</p>
+      <textarea id="impText" data-bind="imp-text" placeholder="Hund – dog&#10;Katze – cat&#10;go | went | gone | gehen"></textarea>
+      <div class="row">
+        <div class="field" style="flex:1;min-width:160px"><label for="impTarget">Speichern in</label><select id="impTarget"><option value="">Neues Thema</option>${S.decks.map(d => `<option value="${d.id}" ${S.make.impTarget === d.id ? 'selected' : ''}>${esc(d.title)}</option>`).join('')}</select></div>
+        <button class="btn primary" data-act="import-go" ${rows.length ? '' : 'disabled'} style="align-self:flex-end">${rows.length ? rows.length + (rows.length === 1 ? ' Karte anlegen' : ' Karten anlegen') : 'Karten anlegen'}</button>
+      </div>
     </section>`;
+}
+function parseImport(text) {
+  const out = [];
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trim(); if (!line) continue;
+    let parts = line.split(/\t|\s*\|\s*/).map(x => x.trim()).filter(Boolean);
+    if (parts.length < 2) parts = line.split(/\s+[–—-]\s+|\s*=\s*|\s*;\s*|\s*:\s+/).map(x => x.trim()).filter(Boolean);
+    if (parts.length >= 3) out.push({ kind: 'verb', inf: parts[0], past: parts[1], pp: parts[2], de: parts[3] || '' });
+    else if (parts.length === 2) out.push({ front: parts[0], back: parts[1] });
+  }
+  return out;
+}
+function importGo() {
+  const rows = parseImport(S.make.imp || ''); if (!rows.length) return;
+  const sel = $('#impTarget'); const target = sel ? sel.value : '';
+  let deck = target ? getDeck(target) : null;
+  if (!deck) {
+    const verbs = rows.every(r => r.kind === 'verb');
+    deck = { id: uid('d'), title: verbs ? 'Verben' : 'Eingefügte Liste', subject: verbs ? 'Englisch' : '', created: Date.now(), updated: Date.now(), cards: [], questions: [] };
+    if (verbs) { deck.kind = 'verbs'; deck.lang = 'en-US'; }
+    S.decks.unshift(deck);
+  }
+  const have = new Set(deck.cards.map(c => normA(c.front)));
+  let n = 0;
+  for (const r of rows) {
+    const card = r.kind === 'verb' ? verbCard(r.inf, r.past, r.pp, r.de) : newCard(r.front, r.back);
+    if (have.has(normA(card.front))) continue; have.add(normA(card.front)); deck.cards.push(card); n++;
+  }
+  saveDeck(deck); S.make.imp = ''; S.make.impTarget = '';
+  toast(n ? n + (n === 1 ? ' Karte angelegt' : ' Karten angelegt') : 'Alles schon vorhanden');
+  go('topics', { type: 'deck', id: deck.id });
 }
 function viewDraft() {
   const d = S.make.draft;
@@ -993,6 +1079,8 @@ const actions = {
   'mode-write'() { stopListening(); const s = S.session; if (s) { s.mode = 'write'; s.speechErr = null; s.listening = false; render(); } },
   reveal() { stopListening(); reveal(); },
   listen() { listen(); },
+  'mic-retry'() { LS.set('wk_micblocked', false); const s = S.session; if (s) s.speechErr = null; render(); },
+  say(el) { say(el.dataset.text, el.dataset.lang || undefined); },
   'ans-next'() { nextAfterAnswer(); },
   'quiz-all'() { startQuiz(null); },
   'quiz-deck'(el) { startQuiz(el.dataset.id); },
@@ -1002,6 +1090,7 @@ const actions = {
   'quiz-again'() { const id = S.quiz && S.quiz.deckId; S.quiz = null; startQuiz(id); },
   'make-for'(el) { S.make.target = el.dataset.id; S.make.phase = 'idle'; S.make.draft = null; go('make'); },
   'make-go'() { makeGo(); },
+  'import-go'() { importGo(); },
   'make-cancel'() { if (S.make.ctl) S.make.ctl.abort(); },
   'make-discard'() { S.make.draft = null; S.make.phase = 'idle'; render(); },
   'make-more'() { S.make.phase = 'idle'; render(); },
@@ -1021,10 +1110,12 @@ document.addEventListener('submit', e => {
   e.preventDefault();
   if (f.dataset.form === 'modal' && modalSubmit) modalSubmit(f);
   else if (f.dataset.form === 'answer') checkTyped(f);
+  else if (f.dataset.form === 'spoken') checkSpokenField(f);
 });
 document.addEventListener('input', e => {
   const t = e.target, b = t.dataset && t.dataset.bind; if (!b) return;
   const d = S.make.draft;
+  if (b === 'imp-text') { S.make.imp = t.value; const btn = $('[data-act=import-go]'); if (btn) { const n = parseImport(t.value).length; btn.disabled = !n; btn.textContent = n ? n + (n === 1 ? ' Karte anlegen' : ' Karten anlegen') : 'Karten anlegen'; } return; }
   if (b === 'search') { S.search = t.value; render(); const i = $('#deckSearch'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } return; }
   if (!d) return;
   const i = +t.dataset.i, k = +t.dataset.k;
@@ -1039,6 +1130,7 @@ document.addEventListener('change', e => {
   if (t.id === 'mkCount') S.make.count = +t.value;
   if (t.id === 'mkTopic') S.make.topic = t.value;
   if (t.id === 'mkText') S.make.text = t.value;
+  if (t.id === 'impTarget') S.make.impTarget = t.value;
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && !$('#modal').hidden) { closeModal(); return; }
